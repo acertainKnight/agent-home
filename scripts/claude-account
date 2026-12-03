@@ -55,6 +55,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 import uuid
@@ -613,10 +614,11 @@ def _resume_args(original, session_id, message=None):
     keep, i = [], 0
     while i < len(original):
         a = original[i]
-        if a in ("-r", "--resume") and i + 1 < len(original) and not original[i + 1].startswith("-"):
+        if a in ("-r", "--resume", "--teleport") and i + 1 < len(original) and not original[i + 1].startswith("-"):
             i += 2
             continue
-        if a in ("-c", "--continue", "-r", "--resume", "rc", "remote-control", "--remote-control"):
+        if a.startswith("--teleport=") or a in ("-c", "--continue", "-r", "--resume", "--teleport",
+                                                "rc", "remote-control", "--remote-control"):
             i += 1
             continue
         if a.startswith("-"):
@@ -627,6 +629,37 @@ def _resume_args(original, session_id, message=None):
         i += 1
     rc = any(a in ("rc", "remote-control", "--remote-control") for a in original)
     return ([message] if message else []) + ["--resume", session_id] + (["--remote-control"] if rc else []) + keep
+
+
+def teleport_id(args):
+    for i, a in enumerate(args):
+        if a.startswith("--teleport="):
+            return a.split("=", 1)[1] or None
+        if a == "--teleport" and i + 1 < len(args) and not args[i + 1].startswith("-"):
+            return args[i + 1]
+    return None
+
+
+def session_owner(session_id, pool):
+    """The account that holds a cloud session; only that account can teleport it.
+    On any other account `claude --teleport` stops at "Session not found". On the
+    owner it gets past the lookup and stops at the missing prompt, since stdin is
+    not a terminal. The check runs with hooks off, in an empty directory, so it
+    starts no session and checks out no branch. The pool's accounts go first."""
+    order = sorted(accounts(), key=lambda a: a["pool"] != pool)
+    with tempfile.TemporaryDirectory() as empty:
+        for a in order:
+            try:
+                r = subprocess.run([CLAUDE_BIN, "--settings", '{"disableAllHooks": true}', "--teleport", session_id],
+                                   env=env_for(a), cwd=empty, stdin=subprocess.DEVNULL,
+                                   capture_output=True, text=True, timeout=60)
+            except subprocess.TimeoutExpired:
+                continue
+            if "Session not found" not in r.stderr and "invalid session ID" not in r.stderr:
+                return a
+    print(f"[claude-account] no account holds {session_id} "
+          f"(checked {', '.join(a['name'] for a in order)})", file=sys.stderr)
+    return None
 
 
 def run(pool, args):
@@ -642,7 +675,8 @@ def run(pool, args):
     if not any(a["pool"] == pool for a in accounts()):
         print(f"no accounts in pool {pool}", file=sys.stderr)
         return 1
-    acct = next_account(pool) or wait_for_reset(pool)
+    sid = teleport_id(args)
+    acct = (session_owner(sid, pool) if sid else None) or next_account(pool) or wait_for_reset(pool)
     if not acct:
         return 1
     tty = my_tty()

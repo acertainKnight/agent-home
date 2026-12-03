@@ -415,3 +415,29 @@ if sys.platform == "darwin":
         del os.environ["CLAUDE_CODE_SESSION_ID"]
 ca.pick, ca.usage_limits = _pick, _limits
 print("desktop self-check ok")
+
+# teleport: the launch goes to the account that holds the cloud session, found by a
+# hook-free `--teleport` in an empty directory; the relaunch after a limit resumes the
+# local copy instead of teleporting again
+assert ca.teleport_id(["--teleport", "session_x", "--model", "opus"]) == "session_x"
+assert ca.teleport_id(["--teleport=cse_y"]) == "cse_y"
+assert ca.teleport_id(["--teleport"]) is None and ca.teleport_id(["-c"]) is None
+assert ca._resume_args(["--teleport", "session_x", "--model", "opus"], "sid") == ["--resume", "sid", "--model", "opus"]
+assert ca._resume_args(["--teleport=session_x"], "sid") == ["--resume", "sid"]
+fake = d / "fake-claude"
+fake.write_text(
+    "#!/bin/sh\n"
+    '[ "$(ls -A)" ] && { echo "probe ran outside an empty dir" >&2; exit 2; }\n'
+    'case "$*" in *disableAllHooks*) ;; *) echo "hooks on" >&2; exit 2;; esac\n'
+    f'[ "$CLAUDE_CONFIG_DIR" = "{d / ".claude-work-2"}" ] && '
+    '{ echo "Error: Input must be provided" >&2; exit 1; }\n'
+    'echo "Session not found: $3" >&2; exit 1\n')
+fake.chmod(0o755)
+_bin, ca.CLAUDE_BIN = ca.CLAUDE_BIN, str(fake)
+try:
+    assert ca.session_owner("session_x", "personal")["name"] == "claude-work-2"
+    fake.write_text('#!/bin/sh\necho "Session not found: $4" >&2; exit 1\n')
+    assert ca.session_owner("session_x", "work") is None
+finally:
+    ca.CLAUDE_BIN = _bin
+print("teleport self-check ok")
