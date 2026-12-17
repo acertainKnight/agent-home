@@ -216,6 +216,14 @@ that mirrors `~/.claude` by symlink (recipe: `~/.agent-home/claude-mirror.json`)
   once it reads under. When the pool is out, a terminal picker (or an iMessage
   question when nobody is at the terminal) offers the `spill_to` pools, the
   built-in wait, or quit.
+- A conversation in the desktop app has no wrapper around it, and it runs on
+  the login of the app copy that started it. On a limit the hook opens
+  `claude://resume?session=<id>` in the next account's copy, which imports the
+  conversation from the shared transcript directory. One message there
+  continues it; the link cannot send one. The first copy still lists the
+  conversation: continue it in one copy only.
+- A text the Messages app refuses is recorded as `imessage_error` in
+  `state/claude-accounts/limit-hits.log`.
 - `claude-account status` shows login, plan, headroom and exhaustion per account
   in pool order. `claude-account clear <name>` drops a wrong exhausted mark.
 - `claude-account desktop <pool|name>` (macOS) opens the Claude desktop app on
