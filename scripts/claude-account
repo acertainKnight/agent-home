@@ -32,7 +32,9 @@ account file inside it and reports signed out.
                                 starting message that says what happened;
                                 `auth ...` runs Claude directly on the caller's
                                 CLAUDE_CONFIG_DIR (unset = ~/.claude)
-  limit-hit                     StopFailure hook (stdin JSON)
+  limit-hit                     StopFailure hook (stdin JSON); a conversation in
+                                the desktop app opens in the next account's
+                                copy of the app, where one message continues it
   feed -- <status-line cmd>     record rate_limits from the status-line JSON,
                                 then run the original status-line command
   rc-ensure                     one Remote Control server per pool (launchd)
@@ -473,10 +475,26 @@ def handoff_path(tty):
     return STATE / "handoff" / f"{(tty or 'notty').replace('/', '_')}.json"
 
 
+def _log(row):
+    """One line in the limit log. A hook has nobody reading its output, so this
+    file is where a failure of the hook's own steps can be found."""
+    log = STATE / "limit-hits.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with open(log, "a") as fh:
+        fh.write(json.dumps({"at": time.time(), **row}) + "\n")
+
+
+def _osascript(args, timeout):
+    """Run osascript; returns the error text, or None when it succeeded."""
+    try:
+        r = subprocess.run(["osascript"] + args, capture_output=True, text=True, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired:
+        return f"no answer within {timeout}s"
+    return (r.stderr or "").strip() or f"exit {r.returncode}" if r.returncode else None
+
+
 def notify(text):
-    subprocess.run(["osascript", "-e",
-                    'display notification {} with title "Claude accounts"'.format(json.dumps(text))],
-                   capture_output=True, timeout=10, check=False)
+    _osascript(["-e", 'display notification {} with title "Claude accounts"'.format(json.dumps(text))], 10)
 
 
 # ---------------------------------------------------------------- limit -----
@@ -517,10 +535,7 @@ def earliest_reset():
 def limit_hit():
     payload = _read_json_stdin()
     text = payload.get("last_assistant_message") or payload.get("error_details") or ""
-    log = STATE / "limit-hits.log"
-    log.parent.mkdir(parents=True, exist_ok=True)
-    with open(log, "a") as fh:
-        fh.write(json.dumps({"at": time.time(), "env_dir": os.environ.get("CLAUDE_CONFIG_DIR"), **payload}) + "\n")
+    _log({"env_dir": os.environ.get("CLAUDE_CONFIG_DIR"), **payload})
     # A resumed session restores subagents that died on the previous account, and
     # they re-report that account's limit under the new one. Only the main
     # conversation's failure says anything about the account it runs on.
@@ -533,6 +548,8 @@ def limit_hit():
              or time.time() + (7 * 86400 if "weekly" in text.lower() else 5 * 3600))
     _write_json(STATE / "exhausted" / f"{acct['name']}.json", {"until": until, "text": text, "at": time.time()})
     nxt = next_account(acct["pool"], exclude=[acct["name"]])
+    if os.environ.get("CLAUDE_CODE_ENTRYPOINT") == "claude-desktop":
+        return desktop_limit_hit(acct, nxt, payload.get("session_id") or "", text, until)
     choices = ([nxt["name"]] if nxt else []) + [
         a["name"] for a in accounts()
         if a["name"] not in (acct["name"], nxt and nxt["name"]) and not exhausted_until(a["name"])]
@@ -549,6 +566,24 @@ def limit_hit():
     root = claude_root_on_tty(tty) if tty else None
     if root:
         os.kill(root, signal.SIGTERM)
+    return 0
+
+
+def desktop_limit_hit(acct, nxt, session_id, text, until):
+    """A conversation in the desktop app runs on the login of the app copy that
+    started it, and no wrapper waits to relaunch it. The next account's copy
+    takes it over through the app's resume link, which imports a conversation
+    from the transcript directory every account shares. The link opens the
+    conversation; it cannot send it a message."""
+    what = f"{acct['name']} hit its limit ({text.split('·')[0].strip()})."
+    if not nxt:
+        announce(f"{what} Every account is out; the earliest reset is {_fmt_until(earliest_reset() or until)}.")
+        return 0
+    opened = (re.fullmatch(r"[0-9a-f-]{36}", session_id)
+              and desktop(nxt["name"], url=f"claude://resume?session={session_id}") == 0)
+    announce(what + (f" The conversation is open in the {nxt['name']} desktop app. Send a message there to continue it."
+                     if opened else
+                     f" Continue it with: claude-account run {nxt['pool']} -- --resume {session_id}"))
     return 0
 
 
@@ -709,14 +744,18 @@ def _chat_guid():
 
 
 def imessage_send(text):
-    """One line to the self chat named in instance.yaml."""
+    """One line to the self chat named in instance.yaml. A send the Messages
+    app refuses (a chat id it does not hold, for one) is written to the limit log."""
     guid = _chat_guid()
     if not guid:
         return False
-    subprocess.run(["osascript", "-e", "on run argv", "-e",
-                    'tell application "Messages" to send (item 1 of argv) to chat id (item 2 of argv)',
-                    "-e", "end run", text, guid], capture_output=True, timeout=20, check=False)
-    return True
+    err = _osascript(["-e", "on run argv", "-e",
+                      'tell application "Messages" to send (item 1 of argv) to chat id (item 2 of argv)',
+                      "-e", "end run", text, guid], 20)
+    if err:
+        _log({"imessage_error": err, "text": text})
+        print(f"[claude-account] the text was not sent: {err}", file=sys.stderr)
+    return not err
 
 
 def announce(text):
@@ -1108,7 +1147,9 @@ def desktop_login_mismatch(acct):
     return bool(seen and want and seen != want)
 
 
-def desktop(target):
+def desktop(target, url=None):
+    """Open the app copy of the pool's account with headroom, or of the named
+    account. `url` is a link for that copy to open (claude://...)."""
     if not DESKTOP_APP.exists():
         print(f"the Claude desktop app is not installed at {DESKTOP_APP}", file=sys.stderr)
         return 1
@@ -1117,10 +1158,13 @@ def desktop(target):
         print(f"no pool or account named {target}", file=sys.stderr)
         return 1
     cmd = ["open", "-a", str(desktop_copy(acct))]
+    tail = [url] if url else []  # `open` reads everything after --args as the app's own arguments
     if not acct["default"]:
         data = desktop_data_dir(acct)
         block_updates(data)
-        cmd += ["--env", f"CLAUDE_CONFIG_DIR={acct['dir']}", "--args", f"--user-data-dir={data}"]
+        cmd += ["--env", f"CLAUDE_CONFIG_DIR={acct['dir']}"]
+        tail += ["--args", f"--user-data-dir={data}"]
+    cmd += tail
     # `open` hands its own environment to the app, and the app hands it to
     # every coding session it starts. A launch from inside a Claude session
     # would pass that session's identity on.

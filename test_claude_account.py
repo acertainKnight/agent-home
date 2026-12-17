@@ -198,6 +198,7 @@ import io
 import subprocess
 import sys
 os.environ["CLAUDE_ACCOUNT_TTY"] = "ttysTEST"
+os.environ.pop("CLAUDE_CODE_ENTRYPOINT", None)  # set when the suite runs inside a desktop app session
 ca.notify = lambda text: None
 for n in ("claude-personal", "claude-work", "claude-work-2", "claude-work-3"):
     (ca.STATE / f"exhausted/{n}.json").unlink(missing_ok=True)
@@ -217,6 +218,30 @@ note = ca._read_json(ca.handoff_path("ttysTEST"))
 assert note["from"] == "claude-work" and note["next"] == "claude-personal", note
 assert "moved from claude-work to claude-personal" in ca.resume_message(note, ca.by_name("claude-personal"))
 ca.handoff_path("ttysTEST").unlink()
+
+# a desktop app conversation opens in the next account's copy through the resume link:
+# no handoff note, no reply window; an id that is not a session id opens nothing
+_desktop, _announce, opened, said = ca.desktop, ca.announce, [], []
+ca.desktop = lambda target, url=None: opened.append((target, url)) or 0
+ca.announce = said.append
+os.environ["CLAUDE_CODE_ENTRYPOINT"] = "claude-desktop"
+sid = "11111111-2222-4333-8444-555555555555"
+for session_id in (sid, "s1; rm -rf"):
+    sys.stdin = io.StringIO(json.dumps({**payload, "session_id": session_id}))
+    assert ca.limit_hit() == 0
+sys.stdin = sys.__stdin__
+assert opened == [("claude-personal", f"claude://resume?session={sid}")], opened
+assert "open in the claude-personal desktop app" in said[0] and "--resume s1" in said[1], said
+assert not ca.handoff_path("ttysTEST").exists()
+del os.environ["CLAUDE_CODE_ENTRYPOINT"]
+ca.desktop, ca.announce = _desktop, _announce
+
+# a text the Messages app refuses lands in the limit log
+_guid, _osa = ca._chat_guid, ca._osascript
+ca._chat_guid, ca._osascript = (lambda: "any;-;+15550100"), (lambda args, timeout: "Can't get chat id")
+assert ca.imessage_send("hello") is False
+assert json.loads((ca.STATE / "limit-hits.log").read_text().splitlines()[-1])["imessage_error"] == "Can't get chat id"
+ca._chat_guid, ca._osascript = _guid, _osa
 del os.environ["CLAUDE_CONFIG_DIR"]
 print("limit-hit self-check ok")
 
@@ -385,6 +410,13 @@ if sys.platform == "darwin":
         calls.clear()
         assert ca.desktop("personal") == 0
         assert [c[0] for c in calls if c[0][0] == "open"] == [["open", "-a", str(d / "Claude.app")]], calls
+
+        # a link goes before --args, which hands everything after it to the app
+        calls.clear()
+        assert ca.desktop("claude-work", url="claude://resume?session=x") == 0
+        assert next(c[0] for c in calls if c[0][0] == "open")[3:] == [
+            "--env", f"CLAUDE_CONFIG_DIR={d / '.claude-work'}", "claude://resume?session=x",
+            "--args", f"--user-data-dir={data}"], calls
         assert ca.desktop("nowhere") == 1
 
         # the data directory last signed in as another account
